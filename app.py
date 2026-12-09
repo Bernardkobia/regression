@@ -9,11 +9,11 @@ try:
     import altair as alt
 except ModuleNotFoundError as err:
     st.error(f"Missing package: **{err.name}**")
-    st.code("pip install streamlit pandas numpy", language="bash")
+    st.code("pip install streamlit pandas numpy altair", language="bash")
     st.stop()
 
 st.title("📈 Simple Linear Regression")
-st.caption("Choose your data, train the model, then predict from values you enter.")
+st.caption("Choose your data, train the model, then type in x values to get predictions.")
 
 
 # ---------- Helpers ----------
@@ -31,9 +31,22 @@ def fit_line(x, y, fit_intercept=True):
         A = np.column_stack([x, np.ones_like(x)])
         (slope, intercept), *_ = np.linalg.lstsq(A, y, rcond=None)
     else:
-        slope = float(np.sum(x * y) / np.sum(x * x)) if np.sum(x * x) else 0.0
+        sxx = np.sum(x * x)
+        slope = float(np.sum(x * y) / sxx) if sxx else 0.0
         intercept = 0.0
     return float(slope), float(intercept)
+
+
+def parse_numbers(text):
+    """Turn '1, 2.5 7\n10' into [1.0, 2.5, 7.0, 10.0]. Returns (values, bad_tokens)."""
+    tokens = text.replace(",", " ").replace(";", " ").split()
+    values, bad = [], []
+    for t in tokens:
+        try:
+            values.append(float(t))
+        except ValueError:
+            bad.append(t)
+    return np.array(values, dtype=float), bad
 
 
 # ---------- 1. Data source ----------
@@ -54,12 +67,12 @@ if source == "Sample data":
     df = make_sample_data(n, true_slope, true_intercept, noise, int(seed))
 
 elif source == "Type values manually":
-    st.subheader("Enter your data")
+    st.subheader("Enter your training data")
     st.write("Edit the table below. Use the bottom row to add more rows.")
     starter = pd.DataFrame(
         {"x": [1.0, 2.0, 3.0, 4.0, 5.0], "y": [2.1, 4.3, 6.2, 8.1, 10.4]}
     )
-    df = st.data_editor(starter, num_rows="dynamic")
+    df = st.data_editor(starter, num_rows="dynamic", key="train_editor")
 
 else:
     file = st.sidebar.file_uploader("Upload a CSV file", type="csv")
@@ -109,42 +122,72 @@ c4.metric("RMSE", f"{rmse:.4f}")
 sign = "+" if intercept >= 0 else "-"
 st.write(f"**Equation:** y = {slope:.4f} · x {sign} {abs(intercept):.4f}")
 
-# ---------- 3. Prediction inputs ----------
-st.sidebar.header("3. Make predictions")
-mode = st.sidebar.radio("Input style", ["Single value", "Several values", "Range"])
+# ---------- 3. Enter x values directly on the page ----------
+st.divider()
+st.subheader("🔢 Enter x values to predict y")
 
 x_min, x_max = float(x.min()), float(x.max())
 new_x = np.array([])
 
-if mode == "Single value":
-    value = st.sidebar.number_input(
-        "Enter X value", value=float(round(x.mean(), 2)), format="%.4f"
-    )
+mode = st.radio(
+    "How do you want to enter x?",
+    ["One value", "Type or paste a list", "Edit a table", "Range"],
+    horizontal=True,
+)
+
+if mode == "One value":
+    col_in, col_out = st.columns([1, 1])
+    with col_in:
+        value = st.number_input(
+            "x value",
+            value=float(round(x.mean(), 2)),
+            step=0.1,
+            format="%.4f",
+            key="single_x",
+        )
     new_x = np.array([value])
+    with col_out:
+        st.metric("Predicted y", f"{slope * value + intercept:.4f}")
 
-elif mode == "Several values":
-    text = st.sidebar.text_input("Enter X values separated by commas", "1, 2.5, 7")
-    try:
-        new_x = np.array([float(v) for v in text.split(",") if v.strip()])
-    except ValueError:
-        st.sidebar.error("Please enter valid numbers separated by commas.")
+elif mode == "Type or paste a list":
+    text = st.text_area(
+        "x values (separate with commas, spaces or new lines)",
+        "1, 2.5, 7",
+        height=110,
+        key="list_x",
+    )
+    new_x, bad = parse_numbers(text)
+    if bad:
+        st.error(f"These entries are not numbers and were skipped: {', '.join(bad)}")
+    if new_x.size == 0:
+        st.info("Type at least one number above.")
 
-else:
-    start = st.sidebar.number_input("Start", value=x_min)
-    stop = st.sidebar.number_input("Stop", value=x_max)
-    steps = st.sidebar.slider("Number of points", 2, 50, 10)
-    new_x = np.linspace(start, stop, steps)
+elif mode == "Edit a table":
+    st.caption("Click a cell to change it; use the bottom row to add more x values.")
+    x_table = st.data_editor(
+        pd.DataFrame({"x": [1.0, 2.5, 7.0]}),
+        num_rows="dynamic",
+        column_config={"x": st.column_config.NumberColumn("x", format="%.4f")},
+        key="table_x",
+    )
+    new_x = pd.to_numeric(x_table["x"], errors="coerce").dropna().to_numpy(dtype=float)
+    if new_x.size == 0:
+        st.info("Add at least one x value to the table.")
+
+else:  # Range
+    r1, r2c, r3 = st.columns(3)
+    start = r1.number_input("Start", value=x_min, key="range_start")
+    stop = r2c.number_input("Stop", value=x_max, key="range_stop")
+    steps = r3.number_input("Number of points", 2, 500, 10, key="range_steps")
+    new_x = np.linspace(start, stop, int(steps))
 
 pred_df = None
 if new_x.size > 0:
     pred_df = pd.DataFrame({"x": new_x, "predicted y": slope * new_x + intercept})
 
-    st.subheader("Predictions")
-    st.dataframe(pred_df)
-    if mode == "Single value":
-        st.success(
-            f"For x = {new_x[0]:.4f}, predicted y = {pred_df['predicted y'].iloc[0]:.4f}"
-        )
+    if mode != "One value":
+        st.dataframe(pred_df, hide_index=True)
+
     if (new_x < x_min).any() or (new_x > x_max).any():
         st.warning(
             f"Some inputs are outside the training range ({x_min:.2f} to {x_max:.2f}). "
@@ -158,6 +201,7 @@ if new_x.size > 0:
     )
 
 # ---------- Chart ----------
+st.divider()
 st.subheader("Visualisation")
 lo = min(x_min, new_x.min()) if new_x.size else x_min
 hi = max(x_max, new_x.max()) if new_x.size else x_max
